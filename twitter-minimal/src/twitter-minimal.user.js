@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 界面精简
 // @namespace    https://github.com/rbqgroup/tampermonkey-scripts
-// @version      0.4.2
+// @version      0.5.0
 // @description  精简 X 界面、净化分享链接、快捷关注、展示 Pixiv 资料链接，并保守省流。
 // @license      MIT
 // @homepageURL  https://github.com/rbqgroup/tampermonkey-scripts/tree/main/twitter-minimal
@@ -23,14 +23,20 @@
 
   // 在页面上下文运行，才能覆盖网站实际使用的剪贴板及网络方法。
   if (window.__twitterMinimal) return;
-  const runtime = { version: '0.4.2', blockedRequests: 0 };
+  const runtime = { version: '0.5.0', blockedRequests: 0 };
   window.__twitterMinimal = runtime;
-  const articleSelector = 'article[data-testid="tweet"]';
-  const hoverCardSelector = '[data-testid="HoverCard"]';
+  const relayArticleSelector = '[role="article"][data-href*="/status/"], '
+    + 'main article:not([role], article article):has([data-engagement-action="reply"])';
+  const articleSelector = `article[data-testid="tweet"], ${relayArticleSelector}`;
+  const hoverCardSelector = '[data-testid="HoverCard"], '
+    + '[data-base-ui-portal] [data-base-ui-focusable][data-open]:has(a[href$="/following"])';
+  const profileNavSelector = '[data-testid="AppTabBar_Profile_Link"], '
+    + '[data-app-frame-nav] nav a:has([data-icon="icon-person"], [data-icon="icon-person-fill"])';
   const pendingArticles = new Set();
   const pendingHoverCards = new Set();
   const profileLinks = new Map();
   const relationships = new Map();
+  const relayAuthors = new Map();
   const pendingFollows = new Map();
   const allowedVideos = new WeakSet();
   let frame = 0;
@@ -149,13 +155,14 @@
     const read = key => params?.get?.(key) || url?.searchParams.get(key);
     let handle = read('screen_name')?.replace(/^@/, '').toLowerCase();
     const userId = read('user_id');
+    const author = relayAuthors.get(userId);
     if (!handle && userId) {
-      handle = [...pendingFollows].find(([, operation]) => operation.userId === userId)?.[0];
+      handle = author?.handle || [...relationships].find(([, state]) => state.userId === userId)?.[0];
     }
     const candidate = handle ? pendingFollows.get(handle) : null;
     const operation = candidate && candidate.sequence < sequence ? candidate : null;
     return { action: /\/create\.json$/.test(url?.pathname || '') ? 'create' : 'destroy',
-      handle, operation, sequence };
+      handle, userId, operation, sequence, protected: operation?.protected ?? author?.protected };
   }
 
   function failRelationship(context, message) {
@@ -166,28 +173,34 @@
     cacheRelationship(handle, {
       following: false, requested: false, phase: 'error', message,
       sequence: context.sequence ?? operation.sequence,
-      userId: operation.userId,
+      userId: operation.userId, protected: operation.protected,
     });
   }
 
   function rememberRelationship(data, context) {
-    if (!data || typeof data.screen_name !== 'string' || data.errors?.length || data.error) {
+    let handle;
+    if (typeof data?.screen_name === 'string') {
+      handle = data.screen_name.toLowerCase();
+    } else if (context.userId && data?.id_str === context.userId) {
+      handle = context.handle;
+    }
+    if (!handle || data.errors?.length || data.error) {
       failRelationship(context, '关注响应未能确认成功，请检查原生提示后重试');
       return;
     }
-    const handle = data.screen_name.toLowerCase();
     if (context.handle && context.handle !== handle) return;
     const pending = pendingFollows.get(handle);
     if (pending && pending !== context.operation) return;
     if ((relationships.get(handle)?.sequence ?? 0) > context.sequence) return;
     if (context.operation) clearTimeout(context.operation.timer);
     pendingFollows.delete(handle);
-    const requested = context.action === 'create' && data.follow_request_sent === true;
+    const requested = context.action === 'create'
+      && (data.follow_request_sent === true || context.protected === true);
     // 实际成功响应中的 following 可能仍为旧值，依据已成功完成的操作确认关系。
     const following = context.action === 'create' && !requested;
     cacheRelationship(handle, {
       following, requested, phase: requested ? 'requested' : following ? 'following' : 'idle',
-      sequence: context.sequence, userId: data.id_str,
+      sequence: context.sequence, userId: data.id_str || context.userId,
     });
   }
 
@@ -317,6 +330,69 @@
       || findUser(tweet.quoted_status, handle, depth + 1);
   }
 
+  function reactFiber(element) {
+    const key = element && Object.keys(element).find(name => name.startsWith('__reactFiber$'));
+    return key ? element[key] : null;
+  }
+
+  function relayRecord(element, prop, type) {
+    let source;
+    const ids = new Set();
+    for (let fiber = reactFiber(element), level = 0; fiber && level < 40; fiber = fiber.return, level++) {
+      const id = fiber.memoizedProps?.[prop]?.__id;
+      if (id) ids.add(id);
+      if (!source) {
+        for (let context = fiber.dependencies?.firstContext; context; context = context.next) {
+          source = context.memoizedValue?.environment?.getStore?.()?.getSource?.();
+          if (source) break;
+        }
+      }
+      if (!source) continue;
+      for (const id of ids) {
+        const record = source.get(id);
+        if (record?.__typename === type) return { record, source };
+      }
+    }
+    return null;
+  }
+
+  function unpackRelay(source, field) {
+    if (field?.__ref) return source.get(field.__ref);
+    if (field?.__refs) return field.__refs.map(id => source.get(id)).filter(Boolean);
+    return field;
+  }
+
+  function relayUser(link, handle) {
+    const result = relayRecord(link, 'user', 'User');
+    if (!result) return null;
+    const { record, source } = result;
+    const core = unpackRelay(source, record.core);
+    if (core?.screen_name?.toLowerCase() !== handle) return null;
+    const bio = unpackRelay(source, record.profile_bio);
+    const entities = unpackRelay(source, bio?.entities);
+    if (entities) {
+      const profileEntities = {};
+      for (const field of ['url', 'description']) {
+        const entry = unpackRelay(source, entities[field]);
+        if (entry) profileEntities[field] = { urls: unpackRelay(source, entry.urls) };
+      }
+      rememberProfile({ screen_name: core.screen_name, entities: profileEntities });
+    }
+    const relationship = unpackRelay(source, record.relationship_perspectives);
+    const following = record.is_following ?? relationship?.following;
+    if (typeof following !== 'boolean' || relationship?.blocking || relationship?.blocked_by) return null;
+    const isProtected = unpackRelay(source, record.privacy)?.protected === true;
+    const known = relayAuthors.get(record.rest_id);
+    if (record.rest_id && (known?.handle !== handle || known?.protected !== isProtected)) {
+      relayAuthors.set(record.rest_id, { handle, protected: isProtected });
+      if (relayAuthors.size > 512) relayAuthors.delete(relayAuthors.keys().next().value);
+    }
+    return {
+      following, requested: record.follow_request_sent === true, userId: record.rest_id,
+      protected: isProtected,
+    };
+  }
+
   function pixivUrl(value) {
     if (typeof value !== 'string' || !value.trim()) return null;
     try {
@@ -379,29 +455,30 @@
     return true;
   }
 
-  function hoverCardHandle(card) {
-    const name = card.querySelector('[data-testid="User-Name"]');
-    for (const anchor of (name || card).querySelectorAll('a[href]')) {
-      const match = /^\/([a-z0-9_]+)$/i.exec(anchor.getAttribute('href') || '');
-      if (match) return match[1].toLowerCase();
-    }
-    return null;
+  function profileHandle(link) {
+    return /^\/([a-z0-9_]+)$/i.exec(link?.getAttribute('href') || '')?.[1].toLowerCase();
   }
 
   function updateHoverCard(card) {
     if (!card.isConnected) return;
-    const handle = hoverCardHandle(card);
+    const name = card.querySelector('[data-testid="User-Name"]') || card;
+    const links = [...name.querySelectorAll('a[href]')];
+    const link = links.find(anchor => {
+      const handle = profileHandle(anchor);
+      return handle && anchor.textContent.trim().toLowerCase() === `@${handle}`;
+    }) || links.find(profileHandle);
+    const handle = profileHandle(link);
     let row = card.querySelector('.x-minimal-pixiv-links');
     if (!handle) {
       row?.remove();
       return;
     }
     // 优先读取悬浮卡自己的资料；时间线缓存作为回退，不另外请求作者主页。
-    const roots = [card, card.querySelector('[data-testid="User-Name"]'),
+    relayUser(link, handle);
+    const roots = [card, name !== card && name,
       card.querySelector('[data-testid^="UserAvatar-Container-"]')].filter(Boolean);
     profileSearch: for (const root of roots) {
-      const key = Object.keys(root).find(name => name.startsWith('__reactFiber$'));
-      let fiber = key ? root[key] : null;
+      let fiber = reactFiber(root);
       for (let level = 0; fiber && level < 40; level++, fiber = fiber.return) {
         const user = fiber.memoizedProps?.user;
         const screenName = user?.screen_name || user?.core?.screen_name || user?.legacy?.screen_name;
@@ -412,15 +489,15 @@
     }
     const nativeLinks = [...card.querySelectorAll('a[href]')]
       .filter(anchor => !anchor.closest('.x-minimal-pixiv-links'));
-    const links = (profileLinks.get(handle)?.links || []).filter(link => !nativeLinks.some(anchor => {
+    const pixivLinks = (profileLinks.get(handle)?.links || []).filter(link => !nativeLinks.some(anchor => {
       return link.aliases.includes(anchor.href) || pixivUrl(anchor.href) === link.href;
     }));
-    if (!links.length) {
+    if (!pixivLinks.length) {
       // TODO：间接跳转站点或页面未提供展开地址时暂不解析，避免额外请求及错误归属。
       row?.remove();
       return;
     }
-    const signature = JSON.stringify([handle, links.map(link => link.href)]);
+    const signature = JSON.stringify([handle, pixivLinks.map(link => link.href)]);
     if (row?.dataset.signature === signature) return;
     if (!row) {
       row = document.createElement('div');
@@ -428,7 +505,7 @@
       (card.firstElementChild || card).appendChild(row);
     }
     row.dataset.signature = signature;
-    row.replaceChildren(...links.map(link => {
+    row.replaceChildren(...pixivLinks.map(link => {
       const anchor = document.createElement('a');
       const url = new URL(link.href);
       anchor.href = link.href;
@@ -447,11 +524,12 @@
     scheduleArticles();
   }
 
-  function authorState(article, handle) {
+  function authorState(article, handle, link) {
     const override = relationships.get(handle);
+    const relay = link && relayUser(link, handle);
     if (override) return override;
-    const key = Object.keys(article).find(name => name.startsWith('__reactFiber$'));
-    let fiber = key ? article[key] : null;
+    if (relay) return relay;
+    let fiber = reactFiber(article);
     for (let level = 0; fiber && level < 40; level++, fiber = fiber.return) {
       const user = findUser(fiber.memoizedProps?.tweet, handle);
       if (user) rememberProfile(user);
@@ -460,8 +538,18 @@
           userId: user.id_str };
       }
     }
-    // TODO：网站更换内部数据结构时补充适配；未知状态不显示按钮，也不新增查询。
     return null;
+  }
+
+  function articleAuthor(article) {
+    const name = article.querySelector('[data-testid="User-Name"], [id$="-author"]')
+      || article.querySelector('[data-anchor-to-hovered-child]');
+    return [...(name?.querySelectorAll('a[href]') || [])].find(profileHandle);
+  }
+
+  function articleCaret(article) {
+    return article.querySelector('[data-testid="caret"], '
+      + 'button[data-slot="xds-menu-trigger"]:not([data-base-ui-tooltip-trigger], [data-engagement-action])');
   }
 
   function waitForFollowItem(handle, caret) {
@@ -476,14 +564,23 @@
         resolve(item);
       };
       const inspect = () => {
-        const item = [...document.querySelectorAll('[role="menuitem"]')].find(element => {
+        const menuId = caret.getAttribute('aria-controls');
+        const menu = menuId ? document.getElementById(menuId) : null;
+        const current = menu?.matches('[role="menu"]') ? menu
+          : document.querySelector('[role="menu"]:not([data-closed])');
+        if (!current) return;
+        const item = [...current.querySelectorAll('[role="menuitem"]:not([aria-disabled="true"], [data-disabled])')].find(element => {
           const text = element.textContent.trim().replace(/\s+/g, ' ').toLowerCase();
+          if (element.querySelector('[data-icon="icon-person-follow"]')) {
+            return text.match(/@[a-z0-9_]+/g)?.join(' ') === `@${handle}`;
+          }
           return ['关注', '關注', 'follow'].some(label => text === `${label} @${handle}`);
         });
         if (item) finish(item);
       };
       const observer = new MutationObserver(inspect);
-      observer.observe(document.body, { childList: true, subtree: true });
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true,
+        attributeFilter: ['aria-controls', 'data-open'] });
       timer = setTimeout(() => {
         if (settled) return;
         settled = true;
@@ -508,22 +605,24 @@
     const button = event.currentTarget;
     const article = button.closest(articleSelector);
     const handle = button.dataset.handle;
-    const state = article && authorState(article, handle);
+    const link = article && articleAuthor(article);
+    const state = profileHandle(link) === handle && authorState(article, handle, link);
     if (!article || !state || state.following || state.requested || pendingFollows.has(handle)) return;
-    const caret = article.querySelector('[data-testid="caret"]');
-    if (!caret || document.querySelector('[role="menu"]')) return;
-    const operation = { userId: state.userId, timer: null, sequence: ++relationshipSequence };
+    const caret = articleCaret(article);
+    if (!caret || document.querySelector('[role="menu"]:not([data-closed])')) return;
+    const operation = { userId: state.userId, protected: state.protected,
+      timer: null, sequence: ++relationshipSequence };
     pendingFollows.set(handle, operation);
     cacheRelationship(handle, {
       following: false, requested: false, phase: 'pending', userId: state.userId,
-      sequence: operation.sequence,
+      protected: state.protected, sequence: operation.sequence,
     });
     operation.timer = setTimeout(() => {
       if (pendingFollows.get(handle) !== operation) return;
       // 超时不代表失败；保留操作标识，阻止重复提交，并继续接受迟到的真实结果。
       cacheRelationship(handle, {
         following: false, requested: false, phase: 'uncertain', userId: operation.userId,
-        sequence: operation.sequence,
+        protected: operation.protected, sequence: operation.sequence,
         message: '服务器尚未确认关注结果，请稍后查看；为避免重复关注，暂不重新提交',
       });
     }, 15000);
@@ -549,18 +648,32 @@
     const source = [...links].find(link => link.closest('[role="group"]'));
     // 时间行已经显示查看数时（例如宽屏详情页）不再复制一份。
     const inline = [...links].find(link => !link.closest('[role="group"]'));
-    const time = source && article.querySelector('[data-testid="User-Name"] time');
-    const line = time?.closest('a')?.parentElement;
+    const time = article.querySelector('[data-testid="User-Name"] time, a[id$="-time"][href*="/status/"]');
+    const timeLink = time?.closest('a');
+    const line = timeLink?.parentElement;
     const existing = article.querySelector('.x-minimal-views');
-    if (!source || inline || !line) {
+    let label;
+    if (!inline && line && source) {
+      // 原生无障碍名称形如“733 次查看。查看帖子分析”，仅保留数量描述。
+      label = (source.getAttribute('aria-label') || '').split(/。|\.\s/)[0].trim()
+        || source.textContent.trim() || '查看';
+      if (/^[\d.,]+$/.test(label)) label += ' 查看';
+    } else if (!inline && line && article.matches(relayArticleSelector)) {
+      const group = article.querySelector('[role="group"]:has([data-engagement-action="reply"])');
+      const tweet = relayRecord(group, 'tweet', 'Tweet');
+      const id = (article.dataset.href || timeLink.pathname).match(/\/status\/(\d+)/)?.[1];
+      const count = tweet && tweet.record.rest_id === id && unpackRelay(tweet.source, tweet.record.views)?.count;
+      if (/^\d+$/.test(String(count))) {
+        const locale = document.documentElement.lang || 'en';
+        const formatted = Number(count).toLocaleString(locale);
+        label = locale.startsWith('zh') ? `${formatted} 次查看` : `${formatted} ${Number(count) === 1 ? 'view' : 'views'}`;
+      }
+    }
+    if (!label) {
       existing?.remove();
       return;
     }
-    // 原生无障碍名称形如“733 次查看。查看帖子分析”，仅保留数量描述。
-    let label = (source.getAttribute('aria-label') || '').split(/。|\.\s/)[0].trim()
-      || source.textContent.trim();
-    if (/^[\d.,]+$/.test(label)) label += ' 查看';
-    const text = `· ${label || '查看'}`;
+    const text = `· ${label}`;
     let item = existing;
     if (!item) {
       item = document.createElement('span');
@@ -573,16 +686,16 @@
   function updateArticle(article) {
     if (!article.isConnected) return;
     updateViewStats(article);
-    const name = article.querySelector('[data-testid="User-Name"]');
-    const link = name?.querySelector('a[href]');
-    const path = link?.getAttribute('href') || '';
-    const handle = /^\/([A-Za-z0-9_]+)$/.exec(path)?.[1].toLowerCase();
+    const link = articleAuthor(article);
+    const handle = profileHandle(link);
     const existing = article.querySelector('.x-minimal-follow');
-    const self = document.querySelector('[data-testid="AppTabBar_Profile_Link"]')?.getAttribute('href');
-    const state = handle && authorState(article, handle);
+    const self = profileHandle(document.querySelector(profileNavSelector));
+    const hoverTrigger = link?.closest('[data-anchor-to-hovered-child]');
+    const line = hoverTrigger?.parentElement || link?.parentElement.parentElement;
+    const state = handle && authorState(article, handle, link);
     const cachedAction = state?.phase && state.phase !== 'idle';
-    if (!state || (!cachedAction && (state.following || state.requested))
-      || self?.toLowerCase() === path.toLowerCase()) {
+    if (!state || !line || !articleCaret(article) || (!cachedAction && (state.following || state.requested))
+      || self === handle) {
       existing?.remove();
       return;
     }
@@ -600,9 +713,12 @@
       }
     }
     // 姓名链接的直接父容器绑定了资料卡事件，按钮必须作为该容器的兄弟节点。
-    const line = link.parentElement.parentElement;
     line.classList.add('x-minimal-author-line');
-    if (button.parentElement !== line) line.appendChild(button);
+    if (hoverTrigger) {
+      if (button.previousElementSibling !== hoverTrigger) hoverTrigger.after(button);
+    } else if (button.parentElement !== line) {
+      line.appendChild(button);
+    }
     button.dataset.handle = handle;
     const phase = state.phase || 'idle';
     const labels = { pending: '关注中', uncertain: '待确认', following: '已关注',
@@ -655,7 +771,9 @@
     };
     const allowPlayback = event => {
       if (!event.isTrusted || !(event.target instanceof Element)) return;
-      const player = event.target.closest('video, [data-testid="videoPlayer"], [data-testid="videoComponent"]');
+      const player = event.target.closest(
+        'video, [data-testid="videoPlayer"], [data-testid="videoComponent"], [data-press-control]:has(video)',
+      );
       if (!player) return;
       const videos = player instanceof HTMLVideoElement ? [player] : player.querySelectorAll('video');
       videos.forEach(video => allowedVideos.add(video));
@@ -693,7 +811,7 @@
     });
     observer.observe(document.body, {
       childList: true, subtree: true, attributes: true,
-      attributeFilter: ['autoplay', 'preload', 'href'],
+      attributeFilter: ['autoplay', 'preload', 'href', 'data-href', 'data-open'],
     });
     runtime.refresh = () => {
       refreshArticles();
@@ -784,8 +902,56 @@
       display: none !important;
     }
 
+    /* 新版应用框架：导航、正文和右栏分别位于两层网格中。 */
+    [data-app-frame] > div > div:has(> main) > aside,
+    [data-app-frame-nav] nav > a:not(
+      [href="/home"], [href="/explore"], [href="/notifications"], [href="/i/chat"], [href="/i/history"],
+      :has([data-icon="icon-person"], [data-icon="icon-person-fill"])
+    ),
+    [data-app-frame-nav] a[aria-label="X"][href="/home"],
+    [data-app-frame-nav] a[href="/compose/post"],
+    [data-app-frame-nav] > div > div:last-child:not(:has(nav)) button[aria-haspopup="menu"],
+    [data-slot="xds-dock"] > [data-slot="xds-dock-window"]:has(
+      > [data-slot="xds-dock-launcher"] :is([data-icon="icon-logo-grok"], [data-icon="icon-chat"])
+    ) {
+      display: none !important;
+    }
+
+    @media (min-width: 768px) {
+      [data-app-frame]:has(> div > div > main) {
+        --x-minimal-nav-width: 72px;
+        --x-main-column-width: 1000px !important;
+        --x-timeline-max-width: var(--x-main-column-width);
+        width: calc(100% - 32px) !important;
+        max-width: calc(var(--x-main-column-width) + 2 * var(--x-minimal-nav-width)) !important;
+      }
+
+      [data-app-frame] > div:has(> [data-app-frame-nav]):has(> div > main) {
+        grid-template-columns: var(--x-minimal-nav-width) minmax(0, 1fr) var(--x-minimal-nav-width) !important;
+      }
+
+      [data-app-frame] > div > div:has(> main) {
+        grid-template-columns: minmax(0, 1fr) !important;
+      }
+
+      [data-app-frame-nav] > div {
+        width: var(--x-minimal-nav-width) !important;
+        --x-sidebar-expanded: 0 !important;
+      }
+    }
+
+    @media (min-width: 1440px) {
+      [data-app-frame]:has(> div > div > main) {
+        --x-minimal-nav-width: 240px;
+      }
+
+      [data-app-frame-nav] > div {
+        --x-sidebar-expanded: 1 !important;
+      }
+    }
+
     /* 左侧导航仅保留主页、探索、通知、聊天、历史、个人资料和更多。 */
-    header nav > :is(a, button):not(
+    header[role="banner"] nav > :is(a, button):not(
       [data-testid="AppTabBar_Home_Link"],
       [data-testid="AppTabBar_Explore_Link"],
       [data-testid="AppTabBar_Notifications_Link"],
@@ -798,9 +964,9 @@
     }
 
     /* 隐藏导航外的标志、独立发帖按钮和账号菜单。 */
-    header h1:has(a[aria-label="X"][href="/home"]),
-    header [data-testid="SideNav_NewTweet_Button"],
-    header [data-testid="SideNav_AccountSwitcher_Button"] {
+    header[role="banner"] h1:has(a[aria-label="X"][href="/home"]),
+    header[role="banner"] [data-testid="SideNav_NewTweet_Button"],
+    header[role="banner"] [data-testid="SideNav_AccountSwitcher_Button"] {
       display: none !important;
     }
 
@@ -843,7 +1009,7 @@
         margin-inline: 0 !important;
       }
 
-      header nav {
+      header[role="banner"] nav {
         width: 100% !important;
       }
 
@@ -949,30 +1115,98 @@
       flex: 1 1 0% !important;
     }
 
+    /* 新版操作栏把动作标识放在按钮外层，分享仍使用原生宽度。 */
+    [role="group"]:has(> [data-engagement-action="reply"]) > div:has(> [data-engagement-action="share"]) {
+      display: contents;
+    }
+
+    [role="group"]:has(> [data-engagement-action="reply"]) :is(
+      [data-engagement-action="reply"],
+      [data-engagement-action="retweet"],
+      [data-engagement-action="like"],
+      [data-engagement-action="bookmark"]
+    ) button {
+      width: 100%;
+      height: 100%;
+      box-sizing: border-box;
+      border-radius: 4px;
+    }
+
+    [role="group"]:has(> [data-engagement-action="reply"]) :is(
+      div[data-engagement-action="bookmark"],
+      div:has(> span[data-engagement-action="bookmark"])
+    ) {
+      flex: 1 1 0%;
+      min-width: 0;
+    }
+
+    [role="group"] [data-engagement-action="reply"] button {
+      background: rgba(29, 155, 240, 0.28) !important;
+    }
+
+    [role="group"] [data-engagement-action="retweet"] button {
+      background: rgba(0, 186, 124, 0.28) !important;
+    }
+
+    [role="group"] [data-engagement-action="like"] button {
+      background: rgba(249, 24, 128, 0.28) !important;
+    }
+
+    [role="group"] [data-engagement-action="bookmark"] button {
+      background: rgba(255, 160, 0, 0.30) !important;
+    }
+
+    [role="group"] button[data-engagement-action="share"] {
+      background: rgba(120, 86, 255, 0.22) !important;
+      border-radius: 4px;
+    }
+
     /* 查看数据只读：取消链接的点击与键盘访问。 */
-    article[data-testid="tweet"] a[href*="/analytics"] {
+    :is(${articleSelector}) a[href*="/analytics"] {
       pointer-events: none !important;
       cursor: default !important;
       text-decoration: none !important;
     }
 
     .x-minimal-views {
-      margin-left: 4px;
+      margin-inline-start: 4px;
       line-height: inherit;
       white-space: nowrap;
     }
 
+    /* 给窄屏作者姓名留出空间，时间和查看数一起换行。 */
+    @media (max-width: 600px) {
+      .x-middot-group:has(> .x-minimal-views) {
+        flex-wrap: wrap;
+        row-gap: 2px;
+      }
+
+      .x-middot-group:has(> .x-minimal-views) > [data-anchor-to-hovered-child] {
+        flex: 1 1 calc(100% - 24px);
+      }
+
+      .x-middot-group:has(> .x-minimal-views):not(:has(> .x-minimal-follow))
+      > [data-anchor-to-hovered-child] {
+        flex-basis: 100%;
+      }
+
+      .x-middot-group > .x-minimal-views {
+        margin-inline-start: 0;
+        font-size: 13px;
+      }
+    }
+
     /* 中等屏幕：只保留导航图标，文字隐藏但无障碍名称仍然保留。 */
     @media (min-width: 768px) and (max-width: 1439px) {
-      header nav > :is(a, button) {
+      header[role="banner"] nav > :is(a, button) {
         align-items: center !important;
       }
 
-      header nav > :is(a, button) > div {
+      header[role="banner"] nav > :is(a, button) > div {
         padding: 12px !important;
       }
 
-      header nav > :is(a, button) > div > div:not(:has(svg)) {
+      header[role="banner"] nav > :is(a, button) > div > div:not(:has(svg)) {
         display: none !important;
       }
     }
