@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 界面精简
 // @namespace    https://github.com/rbqgroup/tampermonkey-scripts
-// @version      0.5.0
+// @version      0.5.1
 // @description  精简 X 界面、净化分享链接、快捷关注、展示 Pixiv 资料链接，并保守省流。
 // @license      MIT
 // @homepageURL  https://github.com/rbqgroup/tampermonkey-scripts/tree/main/twitter-minimal
@@ -23,7 +23,7 @@
 
   // 在页面上下文运行，才能覆盖网站实际使用的剪贴板及网络方法。
   if (window.__twitterMinimal) return;
-  const runtime = { version: '0.5.0', blockedRequests: 0 };
+  const runtime = { version: '0.5.1', blockedRequests: 0 };
   window.__twitterMinimal = runtime;
   const relayArticleSelector = '[role="article"][data-href*="/status/"], '
     + 'main article:not([role], article article):has([data-engagement-action="reply"])';
@@ -599,6 +599,26 @@
     });
   }
 
+  function guardCaretFocus(caret, button) {
+    let timer;
+    const cleanup = () => {
+      document.removeEventListener('focusin', handleFocus, true);
+      clearTimeout(timer);
+    };
+    const handleFocus = event => {
+      if (event.target !== caret) return;
+      cleanup();
+      if (button.isConnected) {
+        button.focus({ preventScroll: true });
+      } else if (document.activeElement === caret) {
+        caret.blur();
+      }
+    };
+    document.addEventListener('focusin', handleFocus, true);
+    timer = setTimeout(cleanup, 5000);
+    return cleanup;
+  }
+
   async function followAuthor(event) {
     event.preventDefault();
     event.stopPropagation();
@@ -629,8 +649,14 @@
     try {
       const item = await waitForFollowItem(handle, caret);
       if (pendingFollows.get(handle) !== operation) return;
-      // 仅在用户点击新增按钮后执行，且严格匹配作者，绝不调用取消关注项。
-      item.click();
+      const stopFocusGuard = guardCaretFocus(caret, button);
+      try {
+        // 仅在用户点击新增按钮后执行，且严格匹配作者，绝不调用取消关注项。
+        item.click();
+      } catch (error) {
+        stopFocusGuard();
+        throw error;
+      }
     } catch (error) {
       failRelationship({ handle, operation }, error.message);
     }
@@ -714,18 +740,16 @@
     }
     // 姓名链接的直接父容器绑定了资料卡事件，按钮必须作为该容器的兄弟节点。
     line.classList.add('x-minimal-author-line');
-    if (hoverTrigger) {
-      if (button.previousElementSibling !== hoverTrigger) hoverTrigger.after(button);
-    } else if (button.parentElement !== line) {
-      line.appendChild(button);
-    }
+    if (line.lastElementChild !== button) line.appendChild(button);
     button.dataset.handle = handle;
     const phase = state.phase || 'idle';
     const labels = { pending: '关注中', uncertain: '待确认', following: '已关注',
       requested: '已请求', error: '重试关注', idle: '关注' };
     const text = labels[phase] || '关注';
     button.dataset.phase = phase;
-    button.disabled = ['pending', 'uncertain', 'following', 'requested'].includes(phase);
+    const locked = ['pending', 'uncertain', 'following', 'requested'].includes(phase);
+    button.disabled = false;
+    button.setAttribute('aria-disabled', String(locked));
     button.setAttribute('aria-label', `${text} @${handle}`);
     button.setAttribute('aria-busy', String(phase === 'pending'));
     button.title = state.message || '';
@@ -883,7 +907,7 @@
       cursor: pointer;
     }
 
-    .x-minimal-follow:disabled {
+    .x-minimal-follow[aria-disabled="true"] {
       cursor: default;
       opacity: 0.6;
     }
@@ -911,9 +935,9 @@
     [data-app-frame-nav] a[aria-label="X"][href="/home"],
     [data-app-frame-nav] a[href="/compose/post"],
     [data-app-frame-nav] > div > div:last-child:not(:has(nav)) button[aria-haspopup="menu"],
-    [data-slot="xds-dock"] > [data-slot="xds-dock-window"]:has(
-      > [data-slot="xds-dock-launcher"] :is([data-icon="icon-logo-grok"], [data-icon="icon-chat"])
-    ) {
+    [data-slot="xds-dock"],
+    [data-app-frame-nav] a[href="/i/grok"],
+    header[role="banner"] a[href="/i/grok"] {
       display: none !important;
     }
 
@@ -1115,9 +1139,30 @@
       flex: 1 1 0% !important;
     }
 
-    /* 新版操作栏把动作标识放在按钮外层，分享仍使用原生宽度。 */
+    /* 新版操作栏把动作标识放在按钮外层；展开最外层收藏/分享包装，使收藏与前三项等分。 */
     [role="group"]:has(> [data-engagement-action="reply"]) > div:has(> [data-engagement-action="share"]) {
       display: contents;
+    }
+
+    [role="group"]:has(> [data-engagement-action="reply"]) > :is(
+      [data-engagement-action="reply"],
+      [data-engagement-action="retweet"],
+      [data-engagement-action="like"]
+    ),
+    [role="group"]:has(> [data-engagement-action="reply"])
+    > div:has(> [data-engagement-action="share"]) > :is(
+      div[data-engagement-action="bookmark"],
+      div:has([data-engagement-action="bookmark"])
+    ) {
+      flex: 1 1 0% !important;
+      min-width: 0;
+    }
+
+    [role="group"]:has(> [data-engagement-action="reply"]) :is(
+      div[data-engagement-action="bookmark"],
+      div:has(> span[data-engagement-action="bookmark"])
+    ) {
+      min-width: 0;
     }
 
     [role="group"]:has(> [data-engagement-action="reply"]) :is(
@@ -1132,12 +1177,15 @@
       border-radius: 4px;
     }
 
-    [role="group"]:has(> [data-engagement-action="reply"]) :is(
-      div[data-engagement-action="bookmark"],
-      div:has(> span[data-engagement-action="bookmark"])
+    [role="group"]:has(> [data-engagement-action="reply"]) button[data-engagement-action="share"] {
+      flex: 0 0 auto;
+    }
+
+    /* 隐藏新版操作栏中的 Grok 入口。 */
+    [role="group"]:has(> [data-engagement-action="reply"]) :is(button, a):has(
+      [data-icon="icon-logo-grok"], [data-icon="icon-logo-grok-fill"]
     ) {
-      flex: 1 1 0%;
-      min-width: 0;
+      display: none !important;
     }
 
     [role="group"] [data-engagement-action="reply"] button {
@@ -1190,7 +1238,18 @@
         flex-basis: 100%;
       }
 
+      .x-middot-group:has(> .x-minimal-views) > .x-minimal-follow {
+        order: 1;
+      }
+
+      .x-middot-group:has(> .x-minimal-views) > :not(
+        [data-anchor-to-hovered-child], .x-minimal-follow, .x-minimal-views
+      ) {
+        order: 2;
+      }
+
       .x-middot-group > .x-minimal-views {
+        order: 3;
         margin-inline-start: 0;
         font-size: 13px;
       }
